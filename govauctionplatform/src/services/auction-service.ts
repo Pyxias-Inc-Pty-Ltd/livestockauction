@@ -1,15 +1,60 @@
 import { Bidder, IBidder, IAdmin, IAuctionApprover, ISeller, User } from "../models/user-model";
 import { generateAuctionNumber, generateStreamKey, isBeforeStartDate, isStartDateBeforeEndDate } from "../shared/functions";
-import { ForbiddenError, NotFoundError } from "../shared/errors";
+import { ForbiddenError, InternalServerError, NotFoundError } from "../shared/errors";
 import { isMongoId } from "validator";
 import { ClientSession, Schema, startSession, Types } from 'mongoose';
-import { MAX_GEO_DISTANCE_AUCTION, EAuctionSortType, EAuctionStatus, EItemStatus, EModels, EPublishedStatus, ESortOrderType, LIST_LIMIT_NUMBER, MAX_LIST_LIMIT_NUMBER, languageType, SERVICE_URLS, KEY_SECRET, auctionInviteEmailTemplate, ETransactionType, EPaymentStatus, ESectorType, EAttachmentType, EStreamProvider } from "../globals";
+import { MAX_GEO_DISTANCE_AUCTION, EAuctionSortType, EAuctionStatus, EItemStatus, EModels, EPermission, EPublishedStatus, ESortOrderType, EUserType, LIST_LIMIT_NUMBER, MAX_LIST_LIMIT_NUMBER, languageType, SERVICE_URLS, KEY_SECRET, auctionInviteEmailTemplate, ETransactionType, EPaymentStatus, ESectorType, EAttachmentType, EStreamProvider } from "../globals";
 import { Auction, IAuction, IAuctionInput, IAuctionAttachment, IRequiredAttribute, IRequiredAttributeInput, RequiredAttribute } from "../models/auction-model";
 import * as axios from "axios";
 import categoryService from "./category-service";
 import forumService from "./forum-service";
 import { Item } from "../models/item-model";
 import { Transaction, ITransactionInput } from "../models/transaction-model";
+import { AuctionCounter, AUCTION_NUMBER_COUNTER_ID } from "../models/auction-counter";
+import gabsValidationService from "./gabs-validation-service";
+import gabsPaymentService from "./gabs-payment-service";
+
+/**
+ * Atomically claim the next auction number sequence value.
+ *
+ * Replaces the old `Auction.count()` scheme, which reissued a number whenever an
+ * auction was deleted. The counter is seeded once from the number of existing
+ * auctions so the first number issued after the switch continues past those the
+ * count-based scheme had already handed out.
+ *
+ * Deliberately not tied to the auction-creation transaction: a number consumed by
+ * a create that later fails is simply skipped, and no two creates can contend for
+ * the counter document inside their transactions.
+ */
+async function nextAuctionNumberSequence(): Promise<number> {
+  const existingCount = await Auction.countDocuments({});
+
+  // Seed a missing counter. A concurrent first use can race the upsert; the unique
+  // _id makes one side fail with E11000, and that side just increments the winner's doc.
+  try {
+    await AuctionCounter.findOneAndUpdate(
+      { _id: AUCTION_NUMBER_COUNTER_ID },
+      { $setOnInsert: { sequenceValue: existingCount } },
+      { upsert: true, new: true },
+    );
+  } catch (error) {
+    if (error?.code !== 11000) {
+      throw error;
+    }
+  }
+
+  const counter = await AuctionCounter.findOneAndUpdate(
+    { _id: AUCTION_NUMBER_COUNTER_ID },
+    { $inc: { sequenceValue: 1 } },
+    { new: true },
+  );
+
+  if (!counter) {
+    throw new InternalServerError('Failed to allocate the next auction number');
+  }
+
+  return counter.sequenceValue;
+}
 
 /**
  * Add an auction.
@@ -33,8 +78,6 @@ async function createAuction(currentUser: IAdmin, input: IAuctionInput): Promise
     const newAuction = new Auction(input);
 
     newAuction.creatorId = currentUser.id;
-    const currentCount = await Auction.count();
-    newAuction.auctionNumber = generateAuctionNumber(currentCount);
 
     // Our own media server needs a stream name before the auction can be broadcast, and every
     // publish/playback URL is derived from it. Generated here, never read from input.
@@ -52,6 +95,17 @@ async function createAuction(currentUser: IAdmin, input: IAuctionInput): Promise
 
     newAuction.status = 'NOT_BEGUN';
 
+    // Validate the registration-fee GABS account (required for government fee auctions).
+    const gabsCheck = await gabsValidationService.validateAuctionRegistrationFeeGabsAccount({
+      creatorId: currentUser.id,
+      sectorType: newAuction.sectorType,
+      hasRegistrationFee: newAuction.hasRegistrationFee,
+      registrationFeeGabsAccountId: input.registrationFeeGabsAccountId,
+    });
+    if (gabsCheck.registrationFeeGabsAccountId) {
+      newAuction.registrationFeeGabsAccountId = gabsCheck.registrationFeeGabsAccountId;
+    }
+
     // Find category
     const category = await categoryService.getById(input.categoryId, { _id: 1 });
 
@@ -59,6 +113,11 @@ async function createAuction(currentUser: IAdmin, input: IAuctionInput): Promise
     if (!category) {
       throw new NotFoundError('Category not found');
     }
+
+    // Issue the next unique auction number before opening the transaction. Old numbering
+    // came from Auction.count(), which repeated after deletes; ORG_BATCH_NO depends on it.
+    const sequence = await nextAuctionNumberSequence();
+    newAuction.auctionNumber = generateAuctionNumber(sequence - 1);
 
     // Start session and mongo acid transaction
     sess = await startSession();
@@ -684,7 +743,12 @@ async function unpublishAuction(currentUser: ISeller | IAuctionApprover, auction
  * Only allowed when publishedStatus is UNPUBLISHED or REJECTED.
  * Only the creator (seller) may edit their own auction.
  */
-async function updateAuction(currentUser: ISeller, auctionId: string, input: Partial<IAuctionInput>): Promise<IAuction> {
+async function updateAuction(
+  currentUser: ISeller,
+  auctionId: string,
+  input: Partial<IAuctionInput>,
+  permissions: string[] = [],
+): Promise<IAuction> {
   try {
     const auction = await getById(auctionId);
 
@@ -692,7 +756,11 @@ async function updateAuction(currentUser: ISeller, auctionId: string, input: Par
       throw new NotFoundError('Auction not found');
     }
 
-    if (auction.creatorId.toString() !== (currentUser as any)._id.toString()) {
+    const allowLockedChange =
+      currentUser.userType === EUserType.ADMIN &&
+      permissions.includes(EPermission.USER_MANAGE);
+
+    if (auction.creatorId.toString() !== (currentUser as any)._id.toString() && !allowLockedChange) {
       throw new ForbiddenError('You do not have permission to edit this auction');
     }
 
@@ -736,6 +804,27 @@ async function updateAuction(currentUser: ISeller, auctionId: string, input: Par
     if (input.hasRegistrationFee === false) {
       delete (input as any).registrationFee;
       unsetFields.registrationFee = '';
+    }
+
+    // Validate the registration-fee GABS account against the seller consistency
+    // rules and the lock (cannot change once a registration fee has been paid).
+    const gabsCheck = await gabsValidationService.validateAuctionRegistrationFeeGabsAccount({
+      creatorId: auction.creatorId,
+      sectorType: input.sectorType ?? auction.sectorType,
+      hasRegistrationFee: input.hasRegistrationFee ?? auction.hasRegistrationFee,
+      registrationFeeGabsAccountId:
+        input.registrationFeeGabsAccountId !== undefined
+          ? input.registrationFeeGabsAccountId
+          : auction.registrationFeeGabsAccountId,
+      existingRegistrationFeeGabsAccountId: auction.registrationFeeGabsAccountId,
+      auctionId: auction._id,
+      allowLockedChange,
+    });
+    if (
+      input.registrationFeeGabsAccountId !== undefined &&
+      gabsCheck.registrationFeeGabsAccountId
+    ) {
+      input.registrationFeeGabsAccountId = gabsCheck.registrationFeeGabsAccountId;
     }
 
     // streamKey is server-owned on every path: drop any caller-supplied value before `input` is
@@ -1095,6 +1184,19 @@ async function revokeInvitedBidder(auctionId: string, bidderId: string): Promise
 
     if (existingRefund) continue;
 
+    // Refund lock: hold the original before creating the refund. If it has
+    // already been sent to GABS, record a post-GABS refund request and skip.
+    const hold = await gabsPaymentService.holdOriginalForRefund(reservation);
+    if (!hold.allowed) {
+      if (hold.reason === 'POSTED') {
+        await gabsPaymentService.recordPostGabsRefundRequest({
+          original: reservation,
+          reason: 'Revoked invitee refund requested after GABS posting',
+        });
+      }
+      continue;
+    }
+
     const refundInput: ITransactionInput = {
       auctionId: reservation.auctionId,
       itemId: reservation.itemId,
@@ -1105,6 +1207,7 @@ async function revokeInvitedBidder(auctionId: string, bidderId: string): Promise
       transactionType: ETransactionType.REFUND,
       relatedTransaction: reservation._id,
       metadata: {},
+      gabs: gabsPaymentService.buildRefundGabsCopy(reservation),
     };
 
     const refundTx = new Transaction(refundInput);

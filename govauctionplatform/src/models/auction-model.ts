@@ -48,6 +48,13 @@ export interface IAuction extends Document {
   hasRegistrationFee: boolean;
   requiredAttributes: string[];
   registrationFee?: number;
+  // GABS revenue account registration fees are posted to. Required for fee auctions
+  // of a government seller (enforced on create/update).
+  registrationFeeGabsAccountId?: Schema.Types.ObjectId;
+  // Working days a winner has to pay for a lot, counted from when the winner is determined.
+  paymentWindowDays: number;
+  /** When the auctioneer was last reminded about unposted GABS-ready money. */
+  gabsReminderSentAt?: Date;
   participantsWithBiddingNumbers: Array<string>;
   globallyEligibleBidders: Array<string>;
   invitedBidders: Array<string>;
@@ -90,6 +97,8 @@ export interface IAuctionInput {
   auctionNumber: string;
   hasRegistrationFee: boolean;
   registrationFee?: number;
+  registrationFeeGabsAccountId?: Schema.Types.ObjectId;
+  paymentWindowDays?: number;
   sectorType: sectorType;
   auctionLocation: string;
   auctionCoordinates: {
@@ -182,6 +191,9 @@ const auctionSchema = new Schema<IAuction>({
   registrationFee: { type: Number, min: 0, required: function (): boolean {
     return (this as IAuction).hasRegistrationFee;
   } },
+  registrationFeeGabsAccountId: { type: Schema.Types.ObjectId, ref: EModels.GABS_ACCOUNT },
+  paymentWindowDays: { type: Number, required: true, min: 1, default: 5 },
+  gabsReminderSentAt: { type: Date },
   sectorType: { type: String, default: ESectorType.GOVERNMENT, enum: [ESectorType.PRIVATE, ESectorType.GOVERNMENT], required: true },
   auctionCoordinates: { type: { type: String, enum: ['Point'], default: 'Point' }, coordinates: { type: [Number], required: true } },
   categoryId: { type: Schema.Types.ObjectId, required: true, ref: EModels.CATEGORY },
@@ -286,6 +298,9 @@ const auctionSchema = new Schema<IAuction>({
 });
 
 auctionSchema.index({ auctionCoordinates: '2dsphere' });
+// Auction numbers are issued from the atomic AuctionCounter and appear in GABS
+// ORG_BATCH_NO, so they must never repeat.
+auctionSchema.index({ auctionNumber: 1 }, { unique: true });
 
 auctionSchema.set('toJSON', {
   virtuals: true,
@@ -483,6 +498,8 @@ auctionSchema.post('save', function(error: any, doc: any, next: any) {
       next(new ConflictError('An auction with this title already exists'));
     } else if (error.message.includes('titleSlug.tn_1')) {
       next(new ConflictError('An auction with this title already exists'));
+    } else if (error.message.includes('auctionNumber_1')) {
+      next(new ConflictError('An auction with this number already exists'));
     } else {
       next(new ConflictError('Duplicate key error'));
     }

@@ -1,5 +1,5 @@
 import { Schema, Document, model } from 'mongoose';
-import { EModels } from '../globals';
+import { EGabsVerificationStatus, EModels } from '../globals';
 
 export interface IGabsAccount extends Document {
   sellerId: Schema.Types.ObjectId;
@@ -8,6 +8,9 @@ export interface IGabsAccount extends Document {
   parentAccount: string;
   accountNumber: string;
   accountName: string;
+  active: boolean;
+  verificationStatus: EGabsVerificationStatus;
+  verifiedAt?: Date;
 }
 
 const gabsAccountSchema = new Schema<IGabsAccount>({
@@ -17,6 +20,14 @@ const gabsAccountSchema = new Schema<IGabsAccount>({
   parentAccount: { type: String, required: true, trim: true },
   accountNumber: { type: String, required: true, trim: true },
   accountName: { type: String, required: true, trim: true },
+  active: { type: Boolean, default: true, required: true },
+  verificationStatus: {
+    type: String,
+    enum: Object.values(EGabsVerificationStatus),
+    default: EGabsVerificationStatus.UNVERIFIED,
+    required: true
+  },
+  verifiedAt: { type: Date },
 }, {
   timestamps: true,
 });

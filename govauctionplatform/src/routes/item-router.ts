@@ -3,7 +3,7 @@ import { Request, Response, Router } from 'express';
 import StatusCodes from 'http-status-codes';
 import * as Joi from 'joi';
 import { isoDateValidation, mongoIdValidation, urlValidation } from '../shared/functions';
-import { requirePermission, requireAnyRole, SellerOnly, BidderOnly, SuperAdminOnly } from '../shared/middleware';
+import { requirePermission, requireAnyRole, BidderOnly, SuperAdminOnly } from '../shared/middleware';
 import { IAdmin, IBidder, ISeller } from '../models/user-model';
 import { EItemSortType, EPermission, ESortOrderType, EUserType, MAX_LIST_LIMIT_NUMBER } from '../globals';
 import { esService } from '../services/elasticsearch-service';
@@ -86,6 +86,7 @@ router.post(p.createItem, requirePermission(EPermission.LOT_CREATE), async (req:
       sellerId: mongoIdValidation.required().messages({
         'any.required': '"sellerId" is a required field'
       }),
+      gabsAccountId: mongoIdValidation.optional(),
       gallery: Joi.array().items(urlValidation).required().messages({
         'any.required': '"gallery" is a required field'
       }),
@@ -215,9 +216,9 @@ router.post(p.createItem, requirePermission(EPermission.LOT_CREATE), async (req:
 });
 
 /**
- * Update an item (seller only, NOT_BEGUN status only)
+ * Update an item (seller, or admin with USER_MANAGE; NOT_BEGUN status only)
  */
-router.put(p.updateItem, SellerOnly(), async (req: Request, res: Response) => {
+router.put(p.updateItem, requirePermission(EPermission.LOT_MANAGE), async (req: Request, res: Response) => {
   try {
     const schema = Joi.object().keys({
       itemId: mongoIdValidation.required().messages({
@@ -242,12 +243,13 @@ router.put(p.updateItem, SellerOnly(), async (req: Request, res: Response) => {
       startTime: isoDateValidation.optional(),
       endTime: isoDateValidation.optional(),
       metadata: Joi.object().optional(),
+      gabsAccountId: mongoIdValidation.optional(),
     }).required();
 
     Joi.assert(req.body, schema);
 
     const { itemId, ...updateData } = req.body;
-    const item = await itemService.updateItem(req.user as ISeller, itemId, updateData);
+    const item = await itemService.updateItem(req.user as ISeller, itemId, updateData, req.permissions);
     return res.status(OK).json({ item });
   } catch (error) {
     throw error;

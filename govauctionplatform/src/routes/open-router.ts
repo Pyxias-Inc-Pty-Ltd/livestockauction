@@ -3,7 +3,7 @@ import { Request, Response, Router } from 'express';
 import StatusCodes from 'http-status-codes';
 import * as Joi from 'joi';
 import { isoAlpha2CountryValidation, isStringNumberLike, mongoIdValidation, phoneValidation, validatePaygateNotifyChecksum } from '../shared/functions';
-import { requireQueueApiKey, deserializeUserOptional } from '../shared/middleware';
+import { requireQueueApiKey, requireQueueApiKeyStrict, deserializeUserOptional } from '../shared/middleware';
 import transactionService from '../services/transaction-service';
 import { Transaction } from '../models/transaction-model';
 import auctionService from '../services/auction-service';
@@ -464,7 +464,7 @@ router.post(p.processSuccessfulPaymentFromPayGate, async (req: Request, res: Res
  * Callback from the refund queue worker after PayHost processes a refund.
  * Updates the refund transaction status based on the PayHost response.
  */
-router.post(p.completeRefund, async (req: Request, res: Response) => {
+router.post(p.completeRefund, requireQueueApiKeyStrict, async (req: Request, res: Response) => {
   try {
     const schema = Joi.object().keys({
       refundTransactionId: Joi.string().required().messages({

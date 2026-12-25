@@ -1,10 +1,26 @@
 import { Schema, model, Document } from 'mongoose';
-import { EModels, EPaymentStatus, EPushMessageReason, ETransactionType, KEY_SECRET, paymentStatus, purchasePaymentFailedTemplate, purchasePaymentTemplate, refundFailedTemplate, refundTemplate, reservePricePaymentFailedTemplate, reservePricePaymentTemplate, SERVICE_URLS, transactionType } from '../globals';
+import { EGabsPaymentStatus, EModels, EPaymentStatus, EPushMessageReason, ETransactionType, KEY_SECRET, paymentStatus, purchasePaymentFailedTemplate, purchasePaymentTemplate, refundFailedTemplate, refundTemplate, reservePricePaymentFailedTemplate, reservePricePaymentTemplate, SERVICE_URLS, transactionType } from '../globals';
 import { firebase } from '../index';
 import { InternalServerError, NotFoundError } from '../shared/errors';
 import { IItem } from './item-model';
 import { IBidder } from './user-model';
 import * as axios from 'axios';
+
+/**
+ * Copy of the GABS account the payment was made against, taken when the payment is
+ * created so later edits to accounts or lots cannot move money already collected,
+ * plus the payment's posting state.
+ */
+export interface IGabsPaymentCopy {
+  accountId: Schema.Types.ObjectId;
+  segment1: string;
+  segment2: string;
+  accountName: string;
+  status: EGabsPaymentStatus;
+  batchId?: Schema.Types.ObjectId;
+  /** When the payment first became READY to post (used for the posting reminder). */
+  readyAt?: Date;
+}
 
 export interface ITransaction extends Document {
   auctionId: Schema.Types.ObjectId;
@@ -19,6 +35,9 @@ export interface ITransaction extends Document {
   externalReference?: string;
   metadata: any;
   transactionType: transactionType;
+  gabs?: IGabsPaymentCopy;
+  /** Winner payment deadline stamped on the winner's purchase placeholder. */
+  paymentDueAt?: Date;
   createdDate: any;
 }
 
@@ -32,12 +51,29 @@ export interface ITransactionInput {
   metadata?: any;
   transactionType: transactionType;
   relatedTransaction?: Schema.Types.ObjectId;
+  gabs?: IGabsPaymentCopy;
+  paymentDueAt?: Date;
 }
 
 export interface IUpdateTransactionInput {
   status?: paymentStatus;
   externalReference?: string;
 }
+
+const gabsCopySchema = new Schema<IGabsPaymentCopy>({
+  accountId: { type: Schema.Types.ObjectId, required: true, ref: EModels.GABS_ACCOUNT },
+  segment1: { type: String, required: true, trim: true, minlength: 4, maxlength: 4 },
+  segment2: { type: String, required: true, trim: true, minlength: 5, maxlength: 5 },
+  accountName: { type: String, required: true, trim: true },
+  status: {
+    type: String,
+    required: true,
+    enum: Object.values(EGabsPaymentStatus),
+    default: EGabsPaymentStatus.NOT_READY
+  },
+  batchId: { type: Schema.Types.ObjectId, ref: EModels.GABS_BATCH },
+  readyAt: { type: Date },
+}, { _id: false });
 
 const schema = new Schema<ITransaction>({
   auctionId: { type: Schema.Types.ObjectId, required: true, ref: EModels.AUCTION },
@@ -51,7 +87,9 @@ const schema = new Schema<ITransaction>({
   status: { type: String, default: EPaymentStatus.PENDING, enum: [EPaymentStatus.CANCELLED, EPaymentStatus.COMPLETED, EPaymentStatus.FAILED, EPaymentStatus.PENDING] },
   relatedTransaction: { type: Schema.Types.ObjectId, ref: EModels.TRANSACTION },
   externalReference: { type: String, trim: true },
-  transactionType: { type: String, required: true, enum: [ETransactionType.PURCHASE, ETransactionType.REFUND, ETransactionType.RESERVATION] }
+  transactionType: { type: String, required: true, enum: [ETransactionType.PURCHASE, ETransactionType.REFUND, ETransactionType.RESERVATION] },
+  gabs: { type: gabsCopySchema, default: undefined },
+  paymentDueAt: { type: Date }
 }, {
   timestamps: {
     createdAt: "createdDate"

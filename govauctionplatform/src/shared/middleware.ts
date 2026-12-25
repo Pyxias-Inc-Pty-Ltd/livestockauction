@@ -244,3 +244,18 @@ export function requireQueueApiKey(req: Request, res: Response, next: NextFuncti
   }
   next();
 }
+
+/**
+ * Require a valid x-api-key header. Unlike requireQueueApiKey, a missing header is
+ * rejected too — use for queue-only callbacks that must never be reachable anonymously.
+ */
+export function requireQueueApiKeyStrict(req: Request, res: Response, next: NextFunction): void {
+  const apiKey = req.headers['x-api-key'];
+  if (apiKey === undefined || apiKey === '') {
+    throw new UnauthorizedError('Missing x-api-key');
+  }
+  if (apiKey !== KEY_SECRET) {
+    throw new UnauthorizedError('Invalid x-api-key');
+  }
+  next();
+}

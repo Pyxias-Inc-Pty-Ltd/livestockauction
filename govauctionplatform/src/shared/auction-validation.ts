@@ -116,6 +116,8 @@ export const createAuctionSchema = Joi.object().keys({
   }),
   isInviteOnly: Joi.boolean().default(false),
   invitedBidders: Joi.array().items(mongoIdValidation).default([]),
+  registrationFeeGabsAccountId: mongoIdValidation.optional(),
+  paymentWindowDays: Joi.number().integer().min(1).default(5),
 }).required();
 
 /**
@@ -174,4 +176,6 @@ export const updateAuctionSchema = Joi.object().keys({
   }),
   isInviteOnly: Joi.boolean(),
   invitedBidders: Joi.array().items(mongoIdValidation),
+  registrationFeeGabsAccountId: mongoIdValidation.optional(),
+  paymentWindowDays: Joi.number().integer().min(1).optional(),
 }).required();

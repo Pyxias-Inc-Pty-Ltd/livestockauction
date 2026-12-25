@@ -62,6 +62,7 @@ jest.mock('../../../src/index', () => ({
 import { createHash } from 'crypto';
 import { Types } from 'mongoose';
 import { Collection, ICollection } from '../../../src/models/collection-model';
+import { Bidder } from '../../../src/models/user-model';
 import { ECollectionStatus, ERefundReason } from '../../../src/globals';
 import { ForbiddenError, NotFoundError } from '../../../src/shared/errors';
 import collectionService from '../../../src/services/collection-service';
@@ -582,6 +583,9 @@ describe('collection-service', () => {
 
     it('filters by buyerId', async () => {
       const buyerId = new Types.ObjectId();
+      // getCollections populates buyerId, so the Bidder document must exist.
+      const buyer = new Bidder(buildBidder({ _id: buyerId }));
+      await buyer.save();
       await seedCollection({ buyerId });
       await seedCollection(); // different buyerId
 
@@ -589,7 +593,7 @@ describe('collection-service', () => {
         new Map([['buyerId', buyerId]])
       );
       expect(results).toHaveLength(1);
-      expect(results[0].buyerId.toString()).toBe(buyerId.toString());
+      expect((results[0].buyerId as any)._id.toString()).toBe(buyerId.toString());
     });
   });
 });

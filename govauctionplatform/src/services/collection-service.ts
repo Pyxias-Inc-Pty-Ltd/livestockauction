@@ -2,31 +2,18 @@ import { Schema, startSession, ClientSession } from 'mongoose';
 import { createHash, randomInt } from 'crypto';
 import { ForbiddenError, NotFoundError } from '../shared/errors';
 import { isMongoId } from 'validator';
-import { collectionOtpEmailTemplate, ECollectionStatus, EPushMessageReason, ERefundReason, KEY_SECRET, LIST_LIMIT_NUMBER, MAX_LIST_LIMIT_NUMBER, ESortOrderType, SERVICE_URLS } from '../globals';
+import { collectionOtpEmailTemplate, ECollectionStatus, EPushMessageReason, ERefundReason, ETransactionType, KEY_SECRET, LIST_LIMIT_NUMBER, MAX_LIST_LIMIT_NUMBER, ESortOrderType, SERVICE_URLS } from '../globals';
 import { Collection, ICollection, ICollectionInput } from '../models/collection-model';
 import { Bidder, IAdmin, IBidder, ISeller, IUser } from '../models/user-model';
 import { IItem } from '../models/item-model';
+import { Transaction } from '../models/transaction-model';
 import auctionService from './auction-service';
 import itemService from './item-service';
+import gabsPaymentService from './gabs-payment-service';
 import { IAuction } from '../models/auction-model';
 import { firebase } from '../index';
 import * as axios from 'axios';
-
-/**
- * Adds the specified number of working days (Mon–Fri) to a date.
- */
-function addWorkingDays(date: Date, days: number): Date {
-  const result = new Date(date);
-  let added = 0;
-  while (added < days) {
-    result.setDate(result.getDate() + 1);
-    const day = result.getDay();
-    if (day !== 0 && day !== 6) {
-      added++;
-    }
-  }
-  return result;
-}
+import { addWorkingDays } from '../shared/working-days';
 
 /**
  * Hash an OTP code bound to an itemId so it cannot be reused across items.
@@ -210,10 +197,22 @@ async function validateCollectionCode(
     throw new ForbiddenError('Invalid collection code');
   }
 
-  collection.status = ECollectionStatus.COLLECTED;
-  collection.collectedAt = new Date();
+  let sess: ClientSession | null = null;
+  try {
+    sess = await startSession();
+    await sess.withTransaction(async () => {
+      collection.status = ECollectionStatus.COLLECTED;
+      collection.collectedAt = new Date();
+      await collection.save({ session: sess });
+      await gabsPaymentService.markCollectionRevenueReady(collection, sess!);
+    });
+  } finally {
+    if (sess) {
+      await sess.endSession();
+    }
+  }
 
-  return await collection.save();
+  return collection;
 }
 
 /**
@@ -286,7 +285,27 @@ async function resolveDispute(
     collection.refundTransactionId = input.refundTransactionId as any;
   }
 
-  return await collection.save();
+  let sess: ClientSession | null = null;
+  try {
+    sess = await startSession();
+    await sess.withTransaction(async () => {
+      const hasRefund = Boolean(collection.refundTransactionId)
+        || Boolean(await Transaction.exists({
+          relatedTransaction: collection.purchaseTransactionId,
+          transactionType: ETransactionType.REFUND,
+        }).session(sess!));
+      await collection.save({ session: sess });
+      if (!hasRefund) {
+        await gabsPaymentService.markCollectionRevenueReady(collection, sess!);
+      }
+    });
+  } finally {
+    if (sess) {
+      await sess.endSession();
+    }
+  }
+
+  return collection;
 }
 
 /**
@@ -378,9 +397,10 @@ async function trackCollectionStatus(): Promise<void> {
         collectionDeadline: { $lt: new Date() }
       }).session(sess);
 
-      const forfeitPromises = overdueCollections.map((col) => {
+      const forfeitPromises = overdueCollections.map(async (col) => {
         col.status = ECollectionStatus.FORFEITED;
-        return col.save({ session: sess });
+        await col.save({ session: sess });
+        await gabsPaymentService.markCollectionRevenueReady(col, sess!);
       });
 
       await Promise.all(forfeitPromises);

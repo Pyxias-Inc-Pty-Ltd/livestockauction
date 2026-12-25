@@ -47,6 +47,15 @@ jest.mock('../../../src/services/forum-service', () => ({
   },
 }));
 
+// GABS validation details live in gabs-validation-service.spec.ts.
+jest.mock('../../../src/services/gabs-validation-service', () => ({
+  __esModule: true,
+  default: {
+    validateAuctionRegistrationFeeGabsAccount: jest.fn().mockResolvedValue({}),
+    validateItemGabsAccount: jest.fn().mockResolvedValue({ gabsAccountId: undefined }),
+  },
+}));
+
 // transaction-model.ts imports `{ firebase } from '../index'` at the module
 // level, so we must mock src/index before any transaction-model import resolves.
 jest.mock('../../../src/index', () => ({
@@ -67,9 +76,12 @@ import {
   EParticipationType,
   ESectorType,
   EStreamProvider,
+  EUserType,
+  EPermission,
 } from '../../../src/globals';
 import auctionService from '../../../src/services/auction-service';
 import categoryService from '../../../src/services/category-service';
+import gabsValidationService from '../../../src/services/gabs-validation-service';
 import { connectTestDbReplSet, disconnectTestDb, clearTestDb } from '../../helpers/db';
 import { buildAuction } from '../../helpers/factories/auction.factory';
 
@@ -677,6 +689,71 @@ describe('auction-service', () => {
       expect(stored).not.toBeNull();
     });
 
+    // ── auction number allocation ───────────────────────────────────────────
+
+    it('issues sequential, distinct auction numbers from the atomic counter', async () => {
+      const first = await auctionService.createAuction(
+        mockAdmin,
+        makeAuctionInput({ title: { en: 'Numbered One', tn: 'Numbered One' } }),
+      );
+      const second = await auctionService.createAuction(
+        mockAdmin,
+        makeAuctionInput({ title: { en: 'Numbered Two', tn: 'Numbered Two' } }),
+      );
+
+      expect(first.auctionNumber).toMatch(/^\d{11,}$/);
+      expect(second.auctionNumber).not.toBe(first.auctionNumber);
+      expect(Number(second.auctionNumber.slice(-3))).toBe(
+        Number(first.auctionNumber.slice(-3)) + 1,
+      );
+    });
+
+    it('does not reuse an auction number after an auction is deleted', async () => {
+      const first = await auctionService.createAuction(mockAdmin, makeAuctionInput());
+      await Auction.deleteOne({ _id: first._id });
+
+      const second = await auctionService.createAuction(mockAdmin, makeAuctionInput());
+
+      expect(second.auctionNumber).not.toBe(first.auctionNumber);
+    });
+
+    it('continues numbering after auctions created by the old count-based scheme', async () => {
+      await seedAuction(); // one pre-existing auction, not minted by the counter
+
+      const created = await auctionService.createAuction(mockAdmin, makeAuctionInput());
+
+      // Counter seeded at 1 (the existing auction), incremented to 2 -> suffix 002.
+      expect(created.auctionNumber.slice(-3)).toBe('002');
+    });
+
+    it('gives concurrent creates distinct numbers', async () => {
+      const [a, b] = await Promise.all([
+        auctionService.createAuction(
+          mockAdmin,
+          makeAuctionInput({ title: { en: 'Concurrent A', tn: 'Concurrent A' } }),
+        ),
+        auctionService.createAuction(
+          mockAdmin,
+          makeAuctionInput({ title: { en: 'Concurrent B', tn: 'Concurrent B' } }),
+        ),
+      ]);
+
+      expect(a.auctionNumber).not.toBe(b.auctionNumber);
+    });
+
+    it('rejects a second auction with the same auctionNumber (unique index backstop)', async () => {
+      const first = await auctionService.createAuction(mockAdmin, makeAuctionInput());
+      const duplicate = new Auction({
+        ...buildAuction({ auctionNumber: first.auctionNumber }),
+        title: { en: 'Duplicate Number', tn: 'Duplicate Number' },
+        thumbnailUrl: 'https://example.com/thumb.jpg',
+        auctionCoordinates: { type: 'Point', coordinates: [25.91, -24.65] },
+        publishedBy: new Types.ObjectId(),
+      });
+
+      await expect(duplicate.save()).rejects.toThrow();
+    });
+
     // ── streamKey generation ────────────────────────────────────────────────
     // The stream identity only matters for our own media server; an embed auction must not
     // grow one. These assert the persisted document, not just the returned value, because
@@ -904,6 +981,53 @@ describe('auction-service', () => {
 
       const stored = await Auction.findById(auction._id);
       expect(stored?.streamKey).toBe('auc-existingkey00000000000000000000');
+    });
+
+    it('allows an admin with USER_MANAGE to edit another seller\'s auction and passes allowLockedChange: true', async () => {
+      const { auction } = await seedEditableAuction();
+      const adminId = new Types.ObjectId();
+      const admin = { _id: adminId, userType: EUserType.ADMIN } as any;
+
+      const updated = await auctionService.updateAuction(
+        admin,
+        auction._id.toString(),
+        { auctionLocation: 'Francistown' } as Partial<IAuctionInput>,
+        [EPermission.USER_MANAGE],
+      );
+
+      expect(updated.auctionLocation).toBe('Francistown');
+      expect(gabsValidationService.validateAuctionRegistrationFeeGabsAccount).toHaveBeenCalledWith(
+        expect.objectContaining({ allowLockedChange: true }),
+      );
+    });
+
+    it('forbids a non-owner admin without USER_MANAGE from editing an auction', async () => {
+      const { auction } = await seedEditableAuction();
+      const adminId = new Types.ObjectId();
+      const admin = { _id: adminId, userType: EUserType.ADMIN } as any;
+
+      await expect(
+        auctionService.updateAuction(
+          admin,
+          auction._id.toString(),
+          { auctionLocation: 'Francistown' } as Partial<IAuctionInput>,
+          [],
+        ),
+      ).rejects.toThrow(ForbiddenError);
+    });
+
+    it('passes allowLockedChange: false for the auction creator', async () => {
+      const { auction, seller } = await seedEditableAuction();
+
+      await auctionService.updateAuction(
+        seller,
+        auction._id.toString(),
+        { auctionLocation: 'Francistown' } as Partial<IAuctionInput>,
+      );
+
+      expect(gabsValidationService.validateAuctionRegistrationFeeGabsAccount).toHaveBeenCalledWith(
+        expect.objectContaining({ allowLockedChange: false }),
+      );
     });
   });
 });

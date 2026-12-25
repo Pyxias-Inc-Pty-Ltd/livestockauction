@@ -6,7 +6,7 @@ import { formatBAITSAnimalEID, getAnimalBreedById, getAnimalByEID, isBeforeStart
 import { ForbiddenError, InternalServerError, NotFoundError, BadRequestError } from "../shared/errors";
 import { isMongoId } from "validator";
 import { Schema } from 'mongoose';
-import { EAuctionStatus, EGenderType, EItemSortType, EItemStatus, ESortOrderType, ESocketEventCode, EUserType, languageType, LIST_LIMIT_NUMBER, MAX_LIST_LIMIT_NUMBER, FLOOR_BID_USER_ID } from "../globals";
+import { EAuctionStatus, EGenderType, EItemSortType, EItemStatus, EPermission, ESortOrderType, ESocketEventCode, EUserType, languageType, LIST_LIMIT_NUMBER, MAX_LIST_LIMIT_NUMBER, FLOOR_BID_USER_ID } from "../globals";
 import { socketEmitter } from "../shared/socket-emitter";
 import auctionService from "./auction-service";
 import transactionService from "./transaction-service";
@@ -14,6 +14,7 @@ import userService from "./user-service";
 import { ClientSession, startSession } from 'mongoose';
 import bidService from "./bid-service";
 import categoryService from "./category-service";
+import gabsValidationService from "./gabs-validation-service";
 import { scheduleCloseLot } from "../queues/close-lot-queue";
 import { acquireBidLockWithWait, releaseBidLock } from "../shared/bid-lock";
 
@@ -68,6 +69,17 @@ async function createItem(currentUser: IAdmin, input: IItemInput): Promise<IItem
     // Check status
     if (auction.status !== 'NOT_BEGUN') {
       throw new ForbiddenError('Can not add an item to a processed auction');
+    }
+
+    // Validate the lot's GABS account against the seller, form and auction rules.
+    const gabsCheck = await gabsValidationService.validateItemGabsAccount({
+      sellerId: input.sellerId,
+      formId: input.formId,
+      gabsAccountId: input.gabsAccountId,
+      auction: { creatorId: auction.creatorId },
+    });
+    if (gabsCheck.gabsAccountId) {
+      newItem.gabsAccountId = gabsCheck.gabsAccountId;
     }
 
     newItem.status = 'NOT_BEGUN';
@@ -215,7 +227,12 @@ async function cancelItem(currentUser: IUser, itemId: string, reason: string): P
 /**
  * Update an item. Only allowed when status is NOT_BEGUN and caller is the seller.
  */
-async function updateItem(currentUser: ISeller, itemId: string, input: Partial<IItemInput>): Promise<IItem> {
+async function updateItem(
+  currentUser: ISeller,
+  itemId: string,
+  input: Partial<IItemInput>,
+  permissions: string[] = [],
+): Promise<IItem> {
   try {
     const item = await getById(itemId);
 
@@ -223,7 +240,11 @@ async function updateItem(currentUser: ISeller, itemId: string, input: Partial<I
       throw new NotFoundError('Item not found');
     }
 
-    if (item.sellerId.toString() !== currentUser.id.toString()) {
+    const allowLockedChange =
+      currentUser.userType === EUserType.ADMIN &&
+      permissions.includes(EPermission.USER_MANAGE);
+
+    if (item.sellerId.toString() !== currentUser.id.toString() && !allowLockedChange) {
       throw new ForbiddenError('You do not have permission to update this item');
     }
 
@@ -237,6 +258,24 @@ async function updateItem(currentUser: ISeller, itemId: string, input: Partial<I
 
     if (input.startTime && input.endTime && !isStartDateBeforeEndDate(new Date(input.startTime), new Date(input.endTime))) {
       throw new ForbiddenError('End time must not come before the start time');
+    }
+
+    const auction = await Auction.findById(item.auctionId, { creatorId: 1 });
+    if (!auction) {
+      throw new NotFoundError('Auction not found');
+    }
+
+    const gabsCheck = await gabsValidationService.validateItemGabsAccount({
+      sellerId: item.sellerId,
+      formId: item.formId,
+      gabsAccountId: input.gabsAccountId,
+      existingGabsAccountId: item.gabsAccountId,
+      itemId: item._id,
+      auction: { creatorId: auction.creatorId },
+      allowLockedChange,
+    });
+    if (gabsCheck.gabsAccountId) {
+      item.gabsAccountId = gabsCheck.gabsAccountId;
     }
 
     const updatableFields: Array<keyof IItemInput> = [
@@ -867,6 +906,22 @@ async function getItemsWithWinnerForRefund(): Promise<IItem[]> {
   );
 }
 
+/**
+ * Return ENDED items with no winner whose completed reservations have not yet
+ * been refunded. Unsold-lot reservations must be refunded too (gap 12), through
+ * the same GABS refund lock as other non-winner refunds.
+ */
+async function getUnsoldItemsForRefund(): Promise<IItem[]> {
+  return await Item.find(
+    {
+      status: EItemStatus.ENDED,
+      $or: [{ winningBidder: null }, { winningBidder: { $exists: false } }],
+      nonWinnerRefundsInitiated: { $ne: true },
+    },
+    { _id: 1 }
+  );
+}
+
 // Export default
 // ── Hybrid floor + online bidding — reassignFloorBid ────────────────────────
 
@@ -950,6 +1005,7 @@ export default {
   getItems,
   getItemsWon,
   getItemsWithWinnerForRefund,
+  getUnsoldItemsForRefund,
   addInvitedBidders,
   removeInvitedBidder,
   getInvitedBidders,
