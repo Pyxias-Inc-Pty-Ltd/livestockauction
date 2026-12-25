@@ -17,6 +17,18 @@ jest.mock('../../../src/shared/middleware', () => {
       next();
     },
     requireQueueApiKey: (_req: any, _res: any, next: any) => next(),
+    requireQueueApiKeyStrict: (req: any, _res: any, next: any) => {
+      const { UnauthorizedError } = jest.requireActual('../../../src/shared/errors');
+      const { KEY_SECRET } = jest.requireActual('../../../src/globals');
+      const apiKey = req.headers['x-api-key'];
+      if (apiKey === undefined || apiKey === '') {
+        throw new UnauthorizedError('Missing x-api-key');
+      }
+      if (apiKey !== KEY_SECRET) {
+        throw new UnauthorizedError('Invalid x-api-key');
+      }
+      next();
+    },
   };
 });
 
@@ -34,7 +46,7 @@ jest.mock('../../../src/services/user-service', () => ({
 }));
 jest.mock('../../../src/services/transaction-service', () => ({
   __esModule: true,
-  default: { processSuccessfulPaymentFromPayGate: jest.fn() },
+  default: { processSuccessfulPaymentFromPayGate: jest.fn(), completeRefund: jest.fn() },
 }));
 jest.mock('../../../src/services/auction-service', () => ({
   __esModule: true,
@@ -422,6 +434,48 @@ describe('open-router', () => {
       const { password: _, ...body } = VALID_BIDDER_BODY;
       const res = await request(app).post(p.createBidder).send(body);
       expect(res.status).toBe(400);
+    });
+  });
+
+  describe('POST /completeRefund', () => {
+    const REFUND_BODY = {
+      refundTransactionId: new Types.ObjectId().toHexString(),
+      statusName: 'Complete',
+      resultCode: '0',
+    };
+
+    it('rejects a request with no x-api-key header', async () => {
+      const res = await request(app).post(p.completeRefund).send(REFUND_BODY);
+      expect(res.status).toBe(401);
+      expect(transactionService.completeRefund).not.toHaveBeenCalled();
+    });
+
+    it('rejects a request with an empty x-api-key header', async () => {
+      const res = await request(app)
+        .post(p.completeRefund)
+        .set('x-api-key', '')
+        .send(REFUND_BODY);
+      expect(res.status).toBe(401);
+      expect(transactionService.completeRefund).not.toHaveBeenCalled();
+    });
+
+    it('rejects a request with the wrong x-api-key header', async () => {
+      const res = await request(app)
+        .post(p.completeRefund)
+        .set('x-api-key', 'wrong-key')
+        .send(REFUND_BODY);
+      expect(res.status).toBe(401);
+      expect(transactionService.completeRefund).not.toHaveBeenCalled();
+    });
+
+    it('accepts a request with the correct x-api-key header', async () => {
+      (transactionService.completeRefund as jest.Mock).mockResolvedValue({ _id: 'refund-1' });
+      const res = await request(app)
+        .post(p.completeRefund)
+        .set('x-api-key', 'test-key-secret')
+        .send(REFUND_BODY);
+      expect(res.status).toBe(200);
+      expect(transactionService.completeRefund).toHaveBeenCalledWith(REFUND_BODY);
     });
   });
 

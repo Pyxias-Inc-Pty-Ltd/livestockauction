@@ -131,7 +131,8 @@ router.post(p.initiateDisputeRefund, requirePermission(EPermission.COLLECTION_RE
     }
 
     const refundTransaction = await transactionService.initiateDisputeRefund(
-      collection.purchaseTransactionId.toString()
+      collection.purchaseTransactionId.toString(),
+      req.user?.id,
     );
 
     return res.status(OK).json({ refundTransaction });

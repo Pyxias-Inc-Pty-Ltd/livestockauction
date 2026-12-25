@@ -11,6 +11,7 @@ import notificationTriggerRouter from '../notification-trigger-router';
 import notificationRouter from '../notification-router';
 import collectionRouter from '../collection-router';
 import gabsAccountRouter from '../gabs-account-router';
+import gabsRouter from '../gabs-router';
 
 // Export the base-router
 const baseRouter = Router();
@@ -28,6 +29,7 @@ baseRouter.use('/notificationTriggers', notificationTriggerRouter);
 baseRouter.use('/notifications', notificationRouter);
 baseRouter.use('/collections', collectionRouter);
 baseRouter.use('/gabs-accounts', gabsAccountRouter);
+baseRouter.use('/gabs', gabsRouter);
 
 // Export default.
 export default baseRouter;

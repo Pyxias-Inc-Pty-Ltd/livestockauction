@@ -29,4 +29,13 @@ import commandLineArgs from 'command-line-args';
             throw result2.error;
         }
     }
+
+    // GABS_TEST_BATCH_DATE is test-only. The server refuses to start if it is set
+    // in production (the date would be stamped on real GABS batches).
+    if (
+        (options.env === 'production' || process.env.NODE_ENV === 'production') &&
+        process.env.GABS_TEST_BATCH_DATE
+    ) {
+        throw new Error('GABS_TEST_BATCH_DATE must not be set in production');
+    }
 })();

@@ -9,6 +9,8 @@ jest.mock('../../../src/shared/middleware', () => {
     deserializeUser: (_req: any, _res: any, next: any) => next(),
     verifyWebhookSignature: (_req: any, _res: any, next: any) => next(),
     SellerOnly: () => (_req: any, _res: any, next: any) => next(),
+    requireAnyRole: (..._roles: string[]) => (_req: any, _res: any, next: any) => next(),
+    SuperAdminOnly: () => (_req: any, _res: any, next: any) => next(),
     BidderOnly: () => (req: any, _res: any, next: any) => {
       if (!req.user) return next(new UnauthorizedError('Authentication required'));
       next();

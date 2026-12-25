@@ -5,6 +5,9 @@ import transactionService from './services/transaction-service';
 import auctionService from './services/auction-service';
 import itemService from './services/item-service';
 import collectionService from './services/collection-service';
+import gabsPostingService from './services/gabs-posting-service';
+import gabsAccountService from './services/gabs-account-service';
+import gabsPaymentService from './services/gabs-payment-service';
 
 /**
  * TTL for cron distributed locks (seconds).
@@ -65,7 +68,26 @@ export function startCronJobs(): void {
           ),
         ]),
       );
+
+      // Unsold lots' reservations are refunded through the same lock (gap 12).
+      const unsoldItems = await itemService.getUnsoldItemsForRefund();
+      await Promise.allSettled(
+        unsoldItems.map((item) =>
+          transactionService.initiateNonWinnerReservationRefunds(
+            item._id.toString(),
+            null,
+          ),
+        ),
+      );
     });
+  });
+
+  // ── Every 30 minutes ──────────────────────────────────────────────────────
+
+  cron.schedule('*/30 * * * *', () => {
+    withCronLock('pollGabsResults', () =>
+      gabsPostingService.pollGabsResults().then(() => undefined),
+    );
   });
 
   // ── Every hour ────────────────────────────────────────────────────────────
@@ -73,6 +95,26 @@ export function startCronJobs(): void {
   cron.schedule('0 * * * *', () => {
     withCronLock('trackCollectionStatus', () =>
       collectionService.trackCollectionStatus(),
+    );
+  });
+
+  cron.schedule('0 * * * *', () => {
+    withCronLock('processWinnerPaymentDeadlines', () =>
+      gabsPaymentService.processWinnerPaymentDeadlines().then(() => undefined),
+    );
+  });
+
+  // ── Daily ─────────────────────────────────────────────────────────────────
+
+  cron.schedule('5 6 * * *', () => {
+    withCronLock('sendGabsPostingReminders', () =>
+      gabsPostingService.sendPostingReminders().then(() => undefined),
+    );
+  });
+
+  cron.schedule('15 2 * * *', () => {
+    withCronLock('recheckGabsAccounts', () =>
+      gabsAccountService.recheckAccounts().then(() => undefined),
     );
   });
 

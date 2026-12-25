@@ -160,7 +160,9 @@
         { "name": "message:write",               "clientRole": true },
 
         { "name": "form:read",                   "clientRole": true },
-        { "name": "form:manage",                 "clientRole": true }
+        { "name": "form:manage",                 "clientRole": true },
+
+        { "name": "gabs:post",                   "clientRole": true }
       ]
     },
 
@@ -185,7 +187,8 @@
               "notification:read", "notification:trigger:manage",
               "forum:read", "forum:write",
               "message:read", "message:write",
-              "form:read", "form:manage"
+              "form:read", "form:manage",
+              "gabs:post"
             ]
           }
         }
@@ -203,7 +206,8 @@
               "user:approver:manage", "user:approver:read",
               "transaction:read",
               "notification:read",
-              "form:read"
+              "form:read",
+              "gabs:post"
             ]
           }
         }
@@ -274,7 +278,8 @@
           "notification:read", "notification:trigger:manage",
           "forum:read", "forum:write",
           "message:read", "message:write",
-          "form:read", "form:manage"
+          "form:read", "form:manage",
+          "gabs:post"
         ]
       }
     ]

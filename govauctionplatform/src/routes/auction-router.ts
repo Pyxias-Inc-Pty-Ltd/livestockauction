@@ -294,15 +294,15 @@ router.get(p.getAllAuctions, requirePermission(EPermission.AUCTION_READ), async 
 });
 
 /**
- * Update an auction (seller only, UNPUBLISHED or REJECTED status only)
+ * Update an auction (creator, or admin with USER_MANAGE; UNPUBLISHED or REJECTED status only)
  */
-router.put(p.updateAuction, SellerOnly(), async (req: Request, res: Response) => {
+router.put(p.updateAuction, requirePermission(EPermission.AUCTION_UPDATE), async (req: Request, res: Response) => {
   try {
     Joi.assert(req.body, updateAuctionSchema);
 
     const { auctionId, ...updateData } = req.body;
 
-    const auction = await auctionService.updateAuction(req.user as ISeller, auctionId, updateData);
+    const auction = await auctionService.updateAuction(req.user as ISeller, auctionId, updateData, req.permissions);
     return res.status(OK).json({ auction });
   } catch (error) {
     throw error;

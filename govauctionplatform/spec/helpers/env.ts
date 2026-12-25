@@ -26,6 +26,10 @@ process.env.PAYGATE_ENCRYPTION_KEY = 'test-paygate-key';
 
 // Misc
 process.env.EXPRESS_SESSION_SECRET = 'test-session-secret';
+process.env.KEY_SECRET = 'test-key-secret';
+// GABS revenue posting: enabled in tests with a deterministic BATCH_DATE.
+process.env.GABS_POSTING_ENABLED = 'true';
+process.env.GABS_TEST_BATCH_DATE = '2026-12-20T00:00:00.000Z';
 process.env.STATE_JWT_SECRET = 'test-state-jwt-secret';
 process.env.BAITS_API_TOKEN = 'test-baits-token';
 process.env.REDIS_HOST = 'localhost';

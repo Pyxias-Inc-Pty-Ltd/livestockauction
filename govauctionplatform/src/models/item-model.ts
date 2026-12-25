@@ -60,6 +60,9 @@ export interface IItem extends Document {
   creatorId: Schema.Types.ObjectId;
   auctionId: Schema.Types.ObjectId;
   sellerId: Schema.Types.ObjectId;
+  // GABS revenue account money for this lot is posted to. Required for government
+  // sellers (enforced on create/update/bulk upload); refers to the GabsAccount document.
+  gabsAccountId?: Schema.Types.ObjectId;
   gallery: Array<string>;
   title: {
     en: string,
@@ -112,6 +115,8 @@ export interface IItemInput {
   creatorId: Schema.Types.ObjectId;
   sellerId: Schema.Types.ObjectId;
   auctionId: Schema.Types.ObjectId;
+  formId: Schema.Types.ObjectId;
+  gabsAccountId?: Schema.Types.ObjectId;
   categoryId: Schema.Types.ObjectId;
   isBeingLivestreamed?: boolean;
   isBidIncrementedManually?: boolean;
@@ -147,6 +152,7 @@ const schema = new Schema<IItem>({
   creatorId: { type: Schema.Types.ObjectId, required: true, ref: EModels.ADMIN },
   auctionId: { type: Schema.Types.ObjectId, required: true, ref: EModels.AUCTION },
   sellerId: { type: Schema.Types.ObjectId, required: true, ref: EModels.SELLER },
+  gabsAccountId: { type: Schema.Types.ObjectId, ref: EModels.GABS_ACCOUNT },
   winningBidder: { type: Schema.Types.ObjectId, ref: EModels.BIDDER },
   title: {
     en: { type: String, required: true, trim: true },

@@ -7,7 +7,7 @@ import { Item } from "../models/item-model";
 import { Forum } from "../models/forum-model";
 import { Auction } from "../models/auction-model";
 import itemService from "./item-service";
-import { EPaymentStatus, EItemStatus, ERefundReason, ESortOrderType, ETransactionSortType, ETransactionType, LIST_LIMIT_NUMBER, LOCAL_NATIONALITY, MAX_LIST_LIMIT_NUMBER, SERVICE_URLS, transactionType, LOCAL_CURRENCY, DEFAULT_LANG, DEFAULT_PAYMENT_EMAIL, LOCALY_COUNTRY_ALPHA_3_CODE, KEY_SECRET, PAYGATE_ENCRYPTION_KEY } from "../globals";
+import { EPaymentStatus, EGabsPaymentStatus, EItemStatus, ERefundReason, ESortOrderType, ETransactionSortType, ETransactionType, LIST_LIMIT_NUMBER, LOCAL_NATIONALITY, MAX_LIST_LIMIT_NUMBER, SERVICE_URLS, transactionType, LOCAL_CURRENCY, DEFAULT_LANG, DEFAULT_PAYMENT_EMAIL, LOCALY_COUNTRY_ALPHA_3_CODE, KEY_SECRET, PAYGATE_ENCRYPTION_KEY } from "../globals";
 import bidService from "./bid-service";
 import userService from "./user-service";
 import * as luxon from "luxon";
@@ -18,6 +18,8 @@ import auctionService from "./auction-service";
 import forumService from "./forum-service";
 import { BidderCounter } from "../models/bidder-counter";
 import collectionService from "./collection-service";
+import gabsPaymentService from "./gabs-payment-service";
+import { addWorkingDays } from "../shared/working-days";
 import axios from "axios";
 
 /**
@@ -41,7 +43,7 @@ async function getSellerPayGateCredentials(sellerId: string): Promise<{ paygateI
 async function initiateItemReservation(currentUser: IBidder, input: { itemId: string }): Promise<ITransaction> {
   try {
 
-    const [item, token] = await Promise.all([itemService.getById(input.itemId, { reservePrice: 1, sellerId: 1, auctionId: 1, invitedBidders: 1 }), tokenService.getActiveToken()]);
+    const [item, token] = await Promise.all([itemService.getById(input.itemId, { reservePrice: 1, sellerId: 1, auctionId: 1, invitedBidders: 1, gabsAccountId: 1 }), tokenService.getActiveToken()]);
 
     // Check if exists
     if (!item) {
@@ -54,7 +56,7 @@ async function initiateItemReservation(currentUser: IBidder, input: { itemId: st
     }
 
     // Find auction
-    const auction = await auctionService.getById(item.auctionId, { participationType: 1, isInviteOnly: 1, invitedBidders: 1, hasRegistrationFee: 1, registrationFee: 1 });
+    const auction = await auctionService.getById(item.auctionId, { participationType: 1, isInviteOnly: 1, invitedBidders: 1, hasRegistrationFee: 1, registrationFee: 1, registrationFeeGabsAccountId: 1 });
 
     // Check if exists
     if (!auction) {
@@ -116,6 +118,14 @@ async function initiateItemReservation(currentUser: IBidder, input: { itemId: st
       return existingReservation;
     }
 
+    // Government payments require a verified, active GABS account.
+    const gabs = await gabsPaymentService.getGabsCopyForPayment({
+      item,
+      auction,
+      useRegistrationFee: auction.hasRegistrationFee,
+      enforce: true,
+    });
+
     // Create payment transaction
     const paymentInput: ITransactionInput = {
       auctionId: item.auctionId,
@@ -125,7 +135,8 @@ async function initiateItemReservation(currentUser: IBidder, input: { itemId: st
       amount: reservationAmount,
       buyerId: currentUser.id,
       sellerId: item.sellerId,
-      metadata: {}
+      metadata: {},
+      gabs,
     };
 
     const newReservation = new Transaction(paymentInput);
@@ -164,7 +175,7 @@ async function initiateItemReservation(currentUser: IBidder, input: { itemId: st
 async function initiatePurchaseItemByWinningBidder(currentUser: IBidder, input: { itemId: string }): Promise<ITransaction> {
   try {
 
-    const [item, token] = await Promise.all([itemService.getById(input.itemId, { reservePrice: 1, sellerId: 1, winningBidder: 1, auctionId: 1, isBidIncrementedManually: 1, isClosedBidding: 1 }), tokenService.getActiveToken()]);
+    const [item, token] = await Promise.all([itemService.getById(input.itemId, { reservePrice: 1, sellerId: 1, winningBidder: 1, auctionId: 1, isBidIncrementedManually: 1, isClosedBidding: 1, gabsAccountId: 1 }), tokenService.getActiveToken()]);
 
     // Check if exists
     if (!item) {
@@ -253,6 +264,11 @@ async function initiatePurchaseItemByWinningBidder(currentUser: IBidder, input: 
       status: { $in: [EPaymentStatus.PENDING, EPaymentStatus.FAILED, EPaymentStatus.CANCELLED] },
     });
 
+    const gabs = await gabsPaymentService.getGabsCopyForPayment({
+      item,
+      enforce: true,
+    });
+
     const existingHadPayGateSession = existingPurchase
       && (existingPurchase.metadata as Map<string, string>).get('PAY_REQUEST_ID');
 
@@ -267,11 +283,19 @@ async function initiatePurchaseItemByWinningBidder(currentUser: IBidder, input: 
           buyerId: currentUser.id,
           sellerId: item.sellerId,
           relatedTransaction: reservation._id,
-          metadata: {}
+          metadata: {},
+          gabs,
         } as ITransactionInput);
 
-    if (!savedPurchase.isNew && savedPurchase.status !== EPaymentStatus.PENDING) {
-      savedPurchase.status = EPaymentStatus.PENDING;
+    if (!savedPurchase.isNew) {
+      // Reusing a placeholder: refresh the amount, the GABS account copy and
+      // the reservation link so the payment posts the right values.
+      savedPurchase.amount = amount;
+      savedPurchase.gabs = gabs as any;
+      savedPurchase.relatedTransaction = reservation._id;
+      if (savedPurchase.status !== EPaymentStatus.PENDING) {
+        savedPurchase.status = EPaymentStatus.PENDING;
+      }
     }
 
     // Resolve per-seller PayGate credentials
@@ -305,7 +329,7 @@ async function initiatePurchaseItemByWinningBidder(currentUser: IBidder, input: 
 async function initiatePurchaseItemUsingBuyoutPrice(currentUser: IBidder, input: { itemId: string }): Promise<ITransaction> {
   try {
 
-    const [item, token] = await Promise.all([itemService.getById(input.itemId, { buyoutPrice: 1, sellerId: 1, auctionId: 1, status: 1 }), tokenService.getActiveToken()]);
+    const [item, token] = await Promise.all([itemService.getById(input.itemId, { buyoutPrice: 1, sellerId: 1, auctionId: 1, status: 1, isPurchased: 1, gabsAccountId: 1 }), tokenService.getActiveToken()]);
 
     // Check if exists
     if (!item) {
@@ -331,6 +355,24 @@ async function initiatePurchaseItemUsingBuyoutPrice(currentUser: IBidder, input:
       throw new ForbiddenError('Buyout is only available before bidding begins');
     }
 
+    // Refuse a buyout when the lot is purchased or already has a pending buyout.
+    if (item.isPurchased) {
+      throw new ForbiddenError('This item has already been purchased');
+    }
+    const existingBuyout = await Transaction.findOne({
+      itemId: item._id,
+      transactionType: ETransactionType.PURCHASE,
+      'metadata.isBuyout': 'true',
+      status: { $in: [EPaymentStatus.PENDING, EPaymentStatus.COMPLETED] },
+    }, { _id: 1, status: 1 });
+    if (existingBuyout) {
+      throw new ForbiddenError(
+        existingBuyout.status === EPaymentStatus.COMPLETED
+          ? 'This item has already been purchased'
+          : 'A buyout payment for this item is already pending',
+      );
+    }
+
     // Check participation type
     if (auction.participationType === 'CITIZEN_ONLY') {
       // Check current bidder nationality
@@ -347,6 +389,12 @@ async function initiatePurchaseItemUsingBuyoutPrice(currentUser: IBidder, input:
     const now = luxon.DateTime.now().setZone(currentUser.tz);
     const endOfDate = now.endOf('day');
 
+    // Government payments require a verified, active GABS account.
+    const gabs = await gabsPaymentService.getGabsCopyForPayment({
+      item,
+      enforce: true,
+    });
+
     // Create payment transaction
     const paymentInput: ITransactionInput = {
       auctionId: item.auctionId,
@@ -356,7 +404,8 @@ async function initiatePurchaseItemUsingBuyoutPrice(currentUser: IBidder, input:
       amount: item.buyoutPrice,
       buyerId: currentUser.id,
       sellerId: item.sellerId,
-      metadata: { isBuyout: 'true' }
+      metadata: { isBuyout: 'true' },
+      gabs,
     };
 
     const newPurchase = new Transaction(paymentInput);
@@ -500,112 +549,125 @@ async function processSuccessfulPaymentFromPayGate(input: {
         return transaction;
     }
 
-    // Start session and mongo ACID transaction
+    // Start session and mongo ACID transaction — payment completion, item flags
+    // and GABS state move together.
     sess = await startSession();
+    let isBuyoutPurchase = false;
 
-    // Find item
-    const item = await itemService.getById(transaction.itemId);
+    await sess.withTransaction(async () => {
+      // Find item
+      const item = await itemService.getById(transaction.itemId);
 
-    if (!item) {
-      throw new NotFoundError('Item not found');
-    }
-
-    // Handle transaction types
-    if (transaction.transactionType === 'RESERVATION') {
-      const forum = await forumService.getForumByAuctionId(item.auctionId);
-      if (!forum) {
-        throw new NotFoundError('Forum not found');
+      if (!item) {
+        throw new NotFoundError('Item not found');
       }
 
-      const stringBuyerId = transaction.buyerId.toString();
-
-      // Atomic $addToSet prevents duplicates even when NOTIFY_URL fires concurrently.
-      await Item.updateOne(
-        { _id: item._id },
-        { $addToSet: { eligibleBidders: stringBuyerId } },
-        { session: sess }
-      );
-
-      await Forum.updateOne(
-        { _id: forum._id },
-        { $addToSet: { participants: stringBuyerId } },
-        { session: sess }
-      );
-
-      const auction = await auctionService.getById(item.auctionId);
-      if (!auction) {
-        throw new NotFoundError('Auction not found');
+      // Payment completes (NOTIFY approved): its GABS state starts at NOT_READY,
+      // keeping the account copy taken at payment creation.
+      if (transaction.gabs) {
+        transaction.gabs.status = EGabsPaymentStatus.NOT_READY;
       }
 
-      if (auction.hasRegistrationFee) {
-        await Auction.updateOne(
-          { _id: auction._id },
-          { $addToSet: { globallyEligibleBidders: stringBuyerId } },
+      // Handle transaction types
+      if (transaction.transactionType === 'RESERVATION') {
+        const forum = await forumService.getForumByAuctionId(item.auctionId);
+        if (!forum) {
+          throw new NotFoundError('Forum not found');
+        }
+
+        const stringBuyerId = transaction.buyerId.toString();
+
+        // Atomic $addToSet prevents duplicates even when NOTIFY_URL fires concurrently.
+        await Item.updateOne(
+          { _id: item._id },
+          { $addToSet: { eligibleBidders: stringBuyerId } },
           { session: sess }
         );
-      }
 
-      if (auction.participantsWithBiddingNumbers.length > 0) {
-        for (let index = 0; index < auction.participantsWithBiddingNumbers.length; index++) {
-          const element = auction.participantsWithBiddingNumbers[index];
-          if (element.includes(stringBuyerId)) {
-            needle = true;
-            break;
+        await Forum.updateOne(
+          { _id: forum._id },
+          { $addToSet: { participants: stringBuyerId } },
+          { session: sess }
+        );
+
+        const auction = await auctionService.getById(item.auctionId);
+        if (!auction) {
+          throw new NotFoundError('Auction not found');
+        }
+
+        if (auction.hasRegistrationFee) {
+          await Auction.updateOne(
+            { _id: auction._id },
+            { $addToSet: { globallyEligibleBidders: stringBuyerId } },
+            { session: sess }
+          );
+        }
+
+        if (auction.participantsWithBiddingNumbers.length > 0) {
+          for (let index = 0; index < auction.participantsWithBiddingNumbers.length; index++) {
+            const element = auction.participantsWithBiddingNumbers[index];
+            if (element.includes(stringBuyerId)) {
+              needle = true;
+              break;
+            }
           }
         }
+
+        if (!needle) {
+          const bidderCounter = await BidderCounter.findOneAndUpdate(
+            { auctionId: item.auctionId },
+            { $inc: { sequenceValue: 1 } },
+            { new: true, upsert: true, session: sess }
+          );
+
+          auction.participantsWithBiddingNumbers.push(
+            `${stringBuyerId}:BIDDER${prefixWithZero(bidderCounter.sequenceValue)}`
+          );
+          await auction.save({ session: sess });
+        }
+
+        await transaction.save({ session: sess });
+
+      } else if (transaction.transactionType === 'PURCHASE') {
+        const meta = transaction.metadata as Map<string, string>;
+        isBuyoutPurchase = meta.get('isBuyout') === 'true';
+
+        await transaction.save({ session: sess });
+
+        if (isBuyoutPurchase) {
+          // Buyout: bidder paid the full buyoutPrice — set them as winner, end the item.
+          await Item.findByIdAndUpdate(item._id, {
+            $set: {
+              isPurchased: true,
+              winningBidder: transaction.buyerId,
+              status: EItemStatus.ENDED,
+            },
+          }, { session: sess });
+        } else {
+          await Item.findByIdAndUpdate(item._id, { $set: { isPurchased: true } }, { session: sess });
+        }
+      } else {
+        await transaction.save({ session: sess });
       }
+    });
 
-      if (!needle) {
-        const bidderCounter = await BidderCounter.findOneAndUpdate(
-          { auctionId: item.auctionId },
-          { $inc: { sequenceValue: 1 } },
-          { new: true, upsert: true, session: sess }
-        );
-
-        auction.participantsWithBiddingNumbers.push(
-          `${stringBuyerId}:BIDDER${prefixWithZero(bidderCounter.sequenceValue)}`
-        );
-        await auction.save({ session: sess });
-      }
-
-      await transaction.save({ session: sess });
-
-    } else if (transaction.transactionType === 'PURCHASE') {
-      const meta = transaction.metadata as Map<string, string>;
-      const isBuyout = meta.get('isBuyout') === 'true';
-
-      await transaction.save();
-
-      if (isBuyout) {
-        // Buyout: bidder paid the full buyoutPrice — set them as winner, end the item,
-        // and refund all prior reservations since the lot was bought before bidding started.
-        await Item.findByIdAndUpdate(item._id, {
-          $set: {
-            isPurchased: true,
-            winningBidder: transaction.buyerId,
-            status: EItemStatus.ENDED,
-          },
-        });
-
+    // Post-commit side effects for purchases.
+    if (transaction.transactionType === 'PURCHASE') {
+      if (isBuyoutPurchase) {
         // Refund all prior reservations — fire-and-forget so refund failures
         // don't block the payment confirmation.
-        initiateCancellationRefunds(item._id.toString())
+        initiateCancellationRefunds(transaction.itemId.toString())
           .catch((err: Error) => {
             console.error(
-              `[transaction-service] Buyout refunds failed for item ${item._id.toString()}: ${err.message}`
+              `[transaction-service] Buyout refunds failed for item ${transaction.itemId.toString()}: ${err.message}`
             );
           });
-      } else {
-        await Item.findByIdAndUpdate(item._id, { $set: { isPurchased: true } });
       }
 
       // Create collection record — done outside the ACID transaction so that
       // a collection-creation failure does not roll back the payment itself.
-      // The OTP code is generated here and should be delivered to the buyer.
       collectionService.createCollection(transaction.itemId, transaction._id)
-        .then(({ otpCode }) => {
-          // TODO: Deliver otpCode to the buyer via push notification / email.
-          // The OTP is intentionally not logged to avoid leaking it.
+        .then(() => {
           console.info(
             `[transaction-service] Collection created for item ${transaction.itemId.toString()}`
           );
@@ -810,7 +872,11 @@ async function trackTransactionStatus (): Promise<void> {
  * @param itemId
  * @param winnerBidderId
  */
-async function createPendingPurchaseForWinner(itemId: string, winnerBidderId: string): Promise<void> {
+async function createPendingPurchaseForWinner(
+  itemId: string,
+  winnerBidderId: string,
+  winnerDate: Date = new Date(),
+): Promise<void> {
   try {
     // Idempotent: skip if any PURCHASE transaction already exists
     const existing = await Transaction.findOne({
@@ -821,7 +887,7 @@ async function createPendingPurchaseForWinner(itemId: string, winnerBidderId: st
     if (existing) return;
 
     const [item, winningBid] = await Promise.all([
-      itemService.getById(itemId, { reservePrice: 1, sellerId: 1, auctionId: 1 }),
+      itemService.getById(itemId, { reservePrice: 1, sellerId: 1, auctionId: 1, gabsAccountId: 1 }),
       bidService.getWinningBid(itemId),
     ]);
     if (!item || !winningBid) return;
@@ -841,7 +907,10 @@ async function createPendingPurchaseForWinner(itemId: string, winnerBidderId: st
       return;
     }
 
-    const auction = await auctionService.getById(item.auctionId, { hasRegistrationFee: 1 });
+    const auction = await auctionService.getById(item.auctionId, {
+      hasRegistrationFee: 1,
+      paymentWindowDays: 1,
+    });
     if (!auction) return;
 
     let amount = winningBid.bidAmount - item.reservePrice;
@@ -857,6 +926,16 @@ async function createPendingPurchaseForWinner(itemId: string, winnerBidderId: st
       }
     }
 
+    // Winner payment deadline: winner date + paymentWindowDays working days.
+    const paymentDueAt = addWorkingDays(winnerDate, auction.paymentWindowDays ?? 5);
+
+    // Background placeholder — do not refuse a government lot here; the payment
+    // initiation paths enforce the account.
+    const gabs = await gabsPaymentService.getGabsCopyForPayment({
+      item,
+      enforce: false,
+    });
+
     const purchase = new Transaction({
       auctionId: item.auctionId,
       currency: LOCAL_CURRENCY,
@@ -867,6 +946,8 @@ async function createPendingPurchaseForWinner(itemId: string, winnerBidderId: st
       sellerId: item.sellerId,
       relatedTransaction: reservation._id,
       metadata: {},
+      gabs,
+      paymentDueAt,
     } as ITransactionInput);
 
     await purchase.save();
@@ -891,7 +972,7 @@ async function createPendingPurchaseForWinner(itemId: string, winnerBidderId: st
  *
  * @param purchaseTransactionId
  */
-async function initiateDisputeRefund(purchaseTransactionId: string): Promise<ITransaction> {
+async function initiateDisputeRefund(purchaseTransactionId: string, requestedBy?: any): Promise<ITransaction> {
   try {
     const purchaseTx = await getById(purchaseTransactionId);
 
@@ -903,6 +984,28 @@ async function initiateDisputeRefund(purchaseTransactionId: string): Promise<ITr
       throw new ForbiddenError('Refund can only be initiated against a PURCHASE transaction');
     }
 
+    // Refuse a dispute refund when one already exists for the payment.
+    const existingRefund = await Transaction.exists({
+      relatedTransaction: purchaseTx._id,
+      transactionType: ETransactionType.REFUND,
+    });
+    if (existingRefund) {
+      throw new ForbiddenError('A refund already exists for this payment');
+    }
+
+    // Refund lock: hold the original before creating the refund.
+    const hold = await gabsPaymentService.holdOriginalForRefund(purchaseTx);
+    if (!hold.allowed) {
+      if (hold.reason === 'IN_PROGRESS') {
+        throw new ForbiddenError('A refund for this payment is already in progress');
+      }
+      await gabsPaymentService.refusePostGabsRefund({
+        original: purchaseTx,
+        reason: 'Dispute refund requested after GABS posting',
+        requestedBy,
+      });
+    }
+
     const refundInput: ITransactionInput = {
       auctionId: purchaseTx.auctionId,
       itemId: purchaseTx.itemId,
@@ -912,7 +1015,8 @@ async function initiateDisputeRefund(purchaseTransactionId: string): Promise<ITr
       amount: purchaseTx.amount,
       transactionType: ETransactionType.REFUND,
       relatedTransaction: purchaseTx._id,
-      metadata: {}
+      metadata: {},
+      gabs: gabsPaymentService.buildRefundGabsCopy(purchaseTx),
     };
 
     const refundTx = new Transaction(refundInput);
@@ -948,10 +1052,19 @@ async function initiateDisputeRefund(purchaseTransactionId: string): Promise<ITr
 
         const isCompleted = statusName.toLowerCase() === 'completed';
         if (isCompleted) {
-          savedRefund.status = EPaymentStatus.COMPLETED;
-          const refundMeta = savedRefund.metadata as Map<string, string>;
-          if (payhostTxId) refundMeta.set('payhostTransactionId', payhostTxId);
-          await savedRefund.save();
+          // Refund completed and original excluded in one database transaction.
+          const sess = await startSession();
+          try {
+            await sess.withTransaction(async () => {
+              savedRefund.status = EPaymentStatus.COMPLETED;
+              const refundMeta = savedRefund.metadata as Map<string, string>;
+              if (payhostTxId) refundMeta.set('payhostTransactionId', payhostTxId);
+              await savedRefund.save({ session: sess });
+              await gabsPaymentService.markOriginalExcluded(purchaseTx._id, sess);
+            });
+          } finally {
+            await sess.endSession();
+          }
         } else {
           console.error(
             `[transaction-service] PayHost dispute refund not completed for ${savedRefund._id}: ` +
@@ -985,14 +1098,20 @@ async function initiateDisputeRefund(purchaseTransactionId: string): Promise<ITr
  * @param itemId
  * @param winningBidderId
  */
-async function initiateNonWinnerReservationRefunds(itemId: string, winningBidderId: string): Promise<void> {
+async function initiateNonWinnerReservationRefunds(
+  itemId: string,
+  winningBidderId: string | null = null,
+): Promise<void> {
   try {
-    const losingReservations = await Transaction.find({
+    const filter: Record<string, any> = {
       itemId,
       transactionType: ETransactionType.RESERVATION,
       status: EPaymentStatus.COMPLETED,
-      buyerId: { $ne: winningBidderId }
-    });
+    };
+    if (winningBidderId) {
+      filter.buyerId = { $ne: winningBidderId };
+    }
+    const losingReservations = await Transaction.find(filter);
 
     if (losingReservations.length === 0) {
       await Item.findByIdAndUpdate(itemId, { $set: { nonWinnerRefundsInitiated: true } });
@@ -1010,6 +1129,19 @@ async function initiateNonWinnerReservationRefunds(itemId: string, winningBidder
         return;
       }
 
+      // Refund lock: hold the original before creating the refund. If it has
+      // already been sent to GABS, record a post-GABS refund request and skip.
+      const hold = await gabsPaymentService.holdOriginalForRefund(reservation);
+      if (!hold.allowed) {
+        if (hold.reason === 'POSTED') {
+          await gabsPaymentService.recordPostGabsRefundRequest({
+            original: reservation,
+            reason: 'Non-winner reservation refund requested after GABS posting',
+          });
+        }
+        return;
+      }
+
       const refundInput: ITransactionInput = {
         auctionId: reservation.auctionId,
         itemId: reservation.itemId,
@@ -1019,7 +1151,8 @@ async function initiateNonWinnerReservationRefunds(itemId: string, winningBidder
         amount: reservation.amount,
         transactionType: ETransactionType.REFUND,
         relatedTransaction: reservation._id,
-        metadata: {}
+        metadata: {},
+        gabs: gabsPaymentService.buildRefundGabsCopy(reservation),
       };
 
       const refundTx = new Transaction(refundInput);
@@ -1050,7 +1183,10 @@ async function initiateNonWinnerReservationRefunds(itemId: string, winningBidder
       }
     }
 
-    if (successes.length === 0) return;
+    if (successes.length === 0) {
+      await Item.findByIdAndUpdate(itemId, { $set: { nonWinnerRefundsInitiated: true } });
+      return;
+    }
 
     // Enqueue each refund via the queue service for async processing with retry.
     // PayHost identifies the original transaction by MerchantOrderId (our MongoDB _id,
@@ -1154,6 +1290,19 @@ async function initiateCancellationRefunds(itemId: string): Promise<void> {
         return;
       }
 
+      // Refund lock: hold the original before creating the refund. If it has
+      // already been sent to GABS, record a post-GABS refund request and skip.
+      const hold = await gabsPaymentService.holdOriginalForRefund(reservation);
+      if (!hold.allowed) {
+        if (hold.reason === 'POSTED') {
+          await gabsPaymentService.recordPostGabsRefundRequest({
+            original: reservation,
+            reason: 'Cancellation refund requested after GABS posting',
+          });
+        }
+        return;
+      }
+
       const refundInput: ITransactionInput = {
         auctionId: reservation.auctionId,
         itemId: reservation.itemId,
@@ -1164,6 +1313,7 @@ async function initiateCancellationRefunds(itemId: string): Promise<void> {
         transactionType: ETransactionType.REFUND,
         relatedTransaction: reservation._id,
         metadata: {},
+        gabs: gabsPaymentService.buildRefundGabsCopy(reservation),
       };
 
       const refundTx = new Transaction(refundInput);
@@ -1278,12 +1428,23 @@ async function markManualRefundComplete(transactionId: string, note?: string): P
   if (transaction.transactionType !== ETransactionType.REFUND) throw new ForbiddenError('Transaction is not a refund');
   if (transaction.metadata?.get('needsManualRefund') !== 'true') throw new ForbiddenError('Transaction does not require manual refund');
 
-  transaction.status = EPaymentStatus.COMPLETED;
-  transaction.metadata?.set('needsManualRefund', 'false');
-  transaction.metadata?.set('manualRefundCompletedAt', new Date().toISOString());
-  if (note) transaction.metadata?.set('manualRefundNote', note);
+  // Mark the refund complete and exclude the original payment in one transaction.
+  const sess = await startSession();
+  try {
+    await sess.withTransaction(async () => {
+      transaction.status = EPaymentStatus.COMPLETED;
+      transaction.metadata?.set('needsManualRefund', 'false');
+      transaction.metadata?.set('manualRefundCompletedAt', new Date().toISOString());
+      if (note) transaction.metadata?.set('manualRefundNote', note);
 
-  await transaction.save();
+      await transaction.save({ session: sess });
+      if (transaction.relatedTransaction) {
+        await gabsPaymentService.markOriginalExcluded(transaction.relatedTransaction, sess);
+      }
+    });
+  } finally {
+    await sess.endSession();
+  }
   return transaction.toObject();
 }
 
@@ -1319,18 +1480,33 @@ async function completeRefund(input: {
 
     const isCompleted = input.statusName.toLowerCase() === 'completed';
     if (isCompleted) {
-      transaction.status = EPaymentStatus.COMPLETED;
-      if (input.payhostTransactionId) meta.set('payhostTransactionId', input.payhostTransactionId);
-      // Clear the manual flag since automated refund succeeded
-      meta.delete('needsManualRefund');
-    } else {
-      console.error(
-        `[transaction-service] PayHost refund not completed for ${input.refundTransactionId}: ` +
-        `status=${input.statusName}, resultCode=${input.resultCode}, resultDescription=${input.resultDescription}`
-      );
-      meta.set('needsManualRefund', 'true');
+      // Refund completion and original exclusion move in one database transaction.
+      const sess = await startSession();
+      try {
+        await sess.withTransaction(async () => {
+          transaction.status = EPaymentStatus.COMPLETED;
+          if (input.payhostTransactionId) meta.set('payhostTransactionId', input.payhostTransactionId);
+          // Clear the manual flag since automated refund succeeded
+          meta.delete('needsManualRefund');
+          meta.set('resultCode', input.resultCode);
+          if (input.resultDescription) meta.set('resultDescription', input.resultDescription);
+
+          await transaction.save({ session: sess });
+          if (transaction.relatedTransaction) {
+            await gabsPaymentService.markOriginalExcluded(transaction.relatedTransaction, sess);
+          }
+        });
+      } finally {
+        await sess.endSession();
+      }
+      return transaction;
     }
 
+    console.error(
+      `[transaction-service] PayHost refund not completed for ${input.refundTransactionId}: ` +
+      `status=${input.statusName}, resultCode=${input.resultCode}, resultDescription=${input.resultDescription}`
+    );
+    meta.set('needsManualRefund', 'true');
     meta.set('resultCode', input.resultCode);
     if (input.resultDescription) meta.set('resultDescription', input.resultDescription);
 
@@ -1408,6 +1584,12 @@ async function initiatePaymentForUser(
     amount = winningBid.bidAmount - item.reservePrice;
   }
 
+  // Government payments require a verified, active GABS account.
+  const gabs = await gabsPaymentService.getGabsCopyForPayment({
+    item,
+    enforce: true,
+  });
+
   // Reuse a stale unsubmitted session if available
   let transaction = await Transaction.findOne({
     buyerId: input.buyerId,
@@ -1425,8 +1607,16 @@ async function initiatePaymentForUser(
       amount,
       transactionType: ETransactionType.PURCHASE,
       currency: LOCAL_CURRENCY,
+      relatedTransaction: reservation._id,
+      gabs,
     });
+  } else {
+    // Reused placeholder: refresh the amount, GABS copy and reservation link.
+    transaction.amount = amount;
+    transaction.gabs = gabs as any;
+    transaction.relatedTransaction = reservation._id;
   }
+  void hadPriorAttempt;
 
   // Resolve per-seller PayGate credentials
   const { paygateId } = await getSellerPayGateCredentials(item.sellerId.toString());

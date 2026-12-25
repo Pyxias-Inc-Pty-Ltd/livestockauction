@@ -25,6 +25,24 @@ jest.mock('../../../src/services/elasticsearch-service', () => ({
   },
 }));
 
+// Avoid loading the full server entrypoint (command-line-args/jose ESM) via the Transaction model.
+jest.mock('../../../src/index', () => ({
+  firebase: {
+    messaging: () => ({ send: jest.fn().mockResolvedValue(undefined) }),
+  },
+}));
+
+// Avoid real HTTP calls from the User welcome-email post-save hook.
+jest.mock('axios', () => {
+  const mockMethods = {
+    get: jest.fn().mockResolvedValue({ data: {} }),
+    post: jest.fn().mockResolvedValue({ data: {} }),
+    put: jest.fn().mockResolvedValue({ data: {} }),
+    delete: jest.fn().mockResolvedValue({ data: {} }),
+  };
+  return { __esModule: true, ...mockMethods, default: mockMethods };
+});
+
 jest.mock('../../../src/services/auction-service', () => ({
   __esModule: true,
   default: {
@@ -52,6 +70,15 @@ jest.mock('../../../src/services/transaction-service', () => ({
     initiatePurchaseItemByWinningBidder: jest.fn(),
     initiatePaymentForUser: jest.fn(),
     initiateCancellationRefunds: jest.fn().mockResolvedValue(undefined),
+  },
+}));
+
+// GABS validations are covered in gabs-validation-service.spec.ts.
+jest.mock('../../../src/services/gabs-validation-service', () => ({
+  __esModule: true,
+  default: {
+    validateItemGabsAccount: jest.fn().mockResolvedValue({ gabsAccountId: undefined }),
+    validateAuctionRegistrationFeeGabsAccount: jest.fn().mockResolvedValue({}),
   },
 }));
 
@@ -103,8 +130,9 @@ import '../../../src/models/form-model';    // register Form model so populate d
 import '../../../src/models/user-model';   // register Bidder model for getEligibleBidders
 import '../../../src/models/auction-model'; // register Auction model (item pre-save hook queries it)
 import { ForbiddenError, InternalServerError, NotFoundError } from '../../../src/shared/errors';
-import { EItemStatus, EPublishedStatus, EUserType, ESocketEventCode, FLOOR_BID_USER_ID } from '../../../src/globals';
+import { EItemStatus, EPublishedStatus, EUserType, ESocketEventCode, FLOOR_BID_USER_ID, EPermission } from '../../../src/globals';
 import itemService from '../../../src/services/item-service';
+import gabsValidationService from '../../../src/services/gabs-validation-service';
 import auctionService from '../../../src/services/auction-service';
 import bidService from '../../../src/services/bid-service';
 import transactionService from '../../../src/services/transaction-service';
@@ -127,6 +155,22 @@ async function seedItem(overrides: Partial<IItem> = {}): Promise<IItem> {
   };
   await Item.collection.insertOne(data as any);
   return (await Item.findById(data._id))!;
+}
+
+/** Seed an Auction document (updateItem loads it to validate seller consistency). */
+async function seedAuctionDoc(overrides: Record<string, any> = {}): Promise<any> {
+  const data = {
+    ...buildAuction(),
+    thumbnailUrl: 'https://example.com/thumb.jpg',
+    auctionCoordinates: { type: 'Point', coordinates: [25.91, -24.65] },
+    publishedBy: new Types.ObjectId(),
+    globallyEligibleBidders: [],
+    numberOfLots: 0,
+    invitedBidders: [],
+    ...overrides,
+  };
+  await Auction.collection.insertOne(data as any);
+  return data;
 }
 
 /** Seed a real Bid document (setWinningBidder verifies against the DB via Bid.exists). */
@@ -778,7 +822,8 @@ describe('item-service', () => {
 
     it('updates fields and returns the saved item', async () => {
       const sellerId = new Types.ObjectId();
-      const item = await seedItem({ status: EItemStatus.NOT_BEGUN, sellerId: sellerId as any });
+      const auction = await seedAuctionDoc();
+      const item = await seedItem({ status: EItemStatus.NOT_BEGUN, sellerId: sellerId as any, auctionId: auction._id as any });
       const seller = { id: sellerId.toString() } as any;
 
       const result = await itemService.updateItem(seller, item.id, { startingBid: 999 });
@@ -788,7 +833,8 @@ describe('item-service', () => {
 
     it('reschedules close-lot job when endTime is updated', async () => {
       const sellerId = new Types.ObjectId();
-      const item = await seedItem({ status: EItemStatus.NOT_BEGUN, sellerId: sellerId as any });
+      const auction = await seedAuctionDoc();
+      const item = await seedItem({ status: EItemStatus.NOT_BEGUN, sellerId: sellerId as any, auctionId: auction._id as any });
       const seller = { id: sellerId.toString() } as any;
       const newEndTime = new Date(Date.now() + 9_000_000);
 
@@ -801,7 +847,8 @@ describe('item-service', () => {
 
     it('does NOT call scheduleCloseLot when endTime is not in the input', async () => {
       const sellerId = new Types.ObjectId();
-      const item = await seedItem({ status: EItemStatus.NOT_BEGUN, sellerId: sellerId as any });
+      const auction = await seedAuctionDoc();
+      const item = await seedItem({ status: EItemStatus.NOT_BEGUN, sellerId: sellerId as any, auctionId: auction._id as any });
       const seller = { id: sellerId.toString() } as any;
 
       await itemService.updateItem(seller, item.id, { startingBid: 750 });
@@ -809,6 +856,49 @@ describe('item-service', () => {
       await new Promise((r) => setImmediate(r));
 
       expect(scheduleCloseLot).not.toHaveBeenCalled();
+    });
+
+    it('allows an admin with USER_MANAGE to update another seller\'s item and passes allowLockedChange: true', async () => {
+      const auction = await seedAuctionDoc();
+      const item = await seedItem({ status: EItemStatus.NOT_BEGUN, auctionId: auction._id as any });
+      const adminId = new Types.ObjectId();
+      const admin = { _id: adminId, id: adminId.toString(), userType: EUserType.ADMIN } as any;
+
+      const result = await itemService.updateItem(
+        admin,
+        item.id,
+        { startingBid: 999 },
+        [EPermission.USER_MANAGE],
+      );
+
+      expect(result.startingBid).toBe(999);
+      expect(gabsValidationService.validateItemGabsAccount).toHaveBeenCalledWith(
+        expect.objectContaining({ allowLockedChange: true }),
+      );
+    });
+
+    it('forbids a non-owner admin without USER_MANAGE from updating an item', async () => {
+      const auction = await seedAuctionDoc();
+      const item = await seedItem({ status: EItemStatus.NOT_BEGUN, auctionId: auction._id as any });
+      const adminId = new Types.ObjectId();
+      const admin = { _id: adminId, id: adminId.toString(), userType: EUserType.ADMIN } as any;
+
+      await expect(
+        itemService.updateItem(admin, item.id, { startingBid: 999 }, []),
+      ).rejects.toThrow(ForbiddenError);
+    });
+
+    it('passes allowLockedChange: false for the owning seller', async () => {
+      const sellerId = new Types.ObjectId();
+      const auction = await seedAuctionDoc();
+      const item = await seedItem({ status: EItemStatus.NOT_BEGUN, sellerId: sellerId as any, auctionId: auction._id as any });
+      const seller = { id: sellerId.toString() } as any;
+
+      await itemService.updateItem(seller, item.id, { startingBid: 999 });
+
+      expect(gabsValidationService.validateItemGabsAccount).toHaveBeenCalledWith(
+        expect.objectContaining({ allowLockedChange: false }),
+      );
     });
   });
 

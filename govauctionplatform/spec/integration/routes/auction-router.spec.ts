@@ -8,6 +8,8 @@ jest.mock('../../../src/shared/middleware', () => {
     },
     deserializeUser: (_req: any, _res: any, next: any) => next(),
     verifyWebhookSignature: (_req: any, _res: any, next: any) => next(),
+    SellerOnly: () => (_req: any, _res: any, next: any) => next(),
+    AuctionApproverOnly: () => (_req: any, _res: any, next: any) => next(),
   };
 });
 
